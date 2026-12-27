@@ -7,6 +7,12 @@ typedef void *(*MSFindSymbol_t)(const char *image, const char *name);
 typedef void (*MSHookFunction_t)(void *symbol, void *replace, void **result);
 typedef void (*MSHookMessageEx_t)(Class _class, SEL sel, IMP imp, IMP *result);
 
+// 直接引用 CydiaSubstrate 导出的符号：确保链接器保留 libsubstrate 依赖。
+// TrollFools 注入时会把该依赖重写到 @executable_path/Frameworks/CydiaSubstrate.framework/CydiaSubstrate，
+// 并把框架复制进目标 App。没有直接引用时链接器会 dead-strip 掉依赖，导致运行时 dlopen 找不到它。
+extern "C" void *MSFindSymbol(const char *image, const char *name);
+extern "C" void MSHookFunction(void *symbol, void *replace, void **result);
+
 static void *gHandle = NULL;
 static const char *gHandlePath = "unknown";
 static MSFindSymbol_t gMSFindSymbol = NULL;
@@ -20,6 +26,20 @@ static bool MHLoadSubstrateNoLog(void) {
     if (tried) return (gHandle != NULL);
     tried = true;
 
+    // 1) TrollFools 会让目标进程在加载本 dylib 前先加载其内置的 CydiaSubstrate。
+    //    此时符号已在全局符号表里，直接 dlsym(RTLD_DEFAULT) 即可命中。
+    gMSFindSymbol = (MSFindSymbol_t)dlsym(RTLD_DEFAULT, "MSFindSymbol");
+    gMSHookFunction = (MSHookFunction_t)dlsym(RTLD_DEFAULT, "MSHookFunction");
+    gMSHookMessageEx = (MSHookMessageEx_t)dlsym(RTLD_DEFAULT, "MSHookMessageEx");
+    if (!gMSFindSymbol) gMSFindSymbol = (MSFindSymbol_t)&MSFindSymbol;
+    if (!gMSHookFunction) gMSHookFunction = (MSHookFunction_t)&MSHookFunction;
+    if (gMSFindSymbol && gMSHookFunction) {
+        gHandle = dlopen(NULL, RTLD_NOW);
+        gHandlePath = "RTLD_DEFAULT / linked CydiaSubstrate";
+        return true;
+    }
+
+    // 2) 越狱环境回退：按固定路径加载 substrate / ellekit / substitute。
     const char *candidates[] = {
         "/var/jb/usr/lib/libsubstrate.dylib",   // rootless
         "/usr/lib/libsubstrate.dylib",          // rootful
